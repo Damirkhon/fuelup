@@ -1,3 +1,4 @@
+import random
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -7,7 +8,13 @@ from django.urls import reverse
 from rest_framework.test import APITestCase
 
 from .along_route import RouteIndex, StationOnRoute, candidate_stations
-from .fuel_plan import NoFeasiblePlan, plan_fuel_stops
+from .fuel_plan import (
+    MAX_RANGE_MILES,
+    MILES_PER_GALLON,
+    NoFeasiblePlan,
+    cheapest_stops,
+    plan_fuel_stops,
+)
 from .models import FuelStation
 from .routing import Route, RouteNotFound, RoutingTimeout, get_route
 from .usa import is_in_usa
@@ -250,3 +257,55 @@ class RouteCacheTests(SimpleTestCase):
             get_route(self.START, self.FINISH)
         self.assertEqual(get_route(self.START, self.FINISH), FAKE_ROUTE)
         self.assertEqual(fetch_route.call_count, 2)
+
+
+class GreedyOptimalityTests(SimpleTestCase):
+    """Check the greedy against a linear-programming solver on random trips.
+
+    The LP finds the true minimum cost by brute mathematical force. Variable
+    x[i] is the miles of fuel bought at station i, and the constraints say the
+    tank never runs dry, never overflows, and lasts to the finish.
+    """
+
+    def lp_minimum_cost(self, stations, total_miles, start_fuel):
+        from scipy.optimize import linprog
+
+        n = len(stations)
+        rows, limits = [], []
+        for i, station in enumerate(stations):
+            # Never run dry: start_fuel + bought before i - mile_i >= 0
+            rows.append([-1.0 if j < i else 0.0 for j in range(n)])
+            limits.append(start_fuel - station.mile)
+            # Never overflow: start_fuel + bought up to i - mile_i <= tank
+            rows.append([1.0 if j <= i else 0.0 for j in range(n)])
+            limits.append(MAX_RANGE_MILES - start_fuel + station.mile)
+        rows.append([-1.0] * n)  # reach the finish
+        limits.append(start_fuel - total_miles)
+        prices = [float(s.station.price) / MILES_PER_GALLON for s in stations]
+        result = linprog(prices, A_ub=rows, b_ub=limits, bounds=[(0, None)] * n)
+        return result.fun if result.status == 0 else None
+
+    def test_greedy_matches_linear_programming_optimum(self):
+        rng = random.Random(42)  # fixed seed: the same trips on every run
+        compared = 0
+        for trip in range(300):
+            total = rng.uniform(300, 2500)
+            miles = sorted(rng.uniform(0, total) for _ in range(rng.randint(1, 40)))
+            stations = [
+                StationOnRoute(make_station(opis_id=k, price=f'{rng.uniform(2.7, 4.6):.3f}'), mile, 0.0)
+                for k, mile in enumerate(miles)
+            ]
+            start_fuel = rng.choice([MAX_RANGE_MILES, rng.uniform(0, MAX_RANGE_MILES)])
+            best = self.lp_minimum_cost(stations, total, start_fuel)
+            try:
+                greedy = sum(stop.cost for stop in cheapest_stops(stations, total, start_fuel))
+            except NoFeasiblePlan:
+                greedy = None
+            with self.subTest(trip=trip):
+                if best is None or greedy is None:
+                    self.assertIsNone(best)  # both must agree it's impossible
+                    self.assertIsNone(greedy)
+                else:
+                    compared += 1
+                    self.assertAlmostEqual(greedy, best, places=6)
+        self.assertGreater(compared, 200)  # most trips must be feasible
