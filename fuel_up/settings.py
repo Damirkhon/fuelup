@@ -140,3 +140,10 @@ MAILERS = {
 
 
 ORS_API_KEY = os.environ.get('ORS_API_KEY', '')
+
+CACHES = {
+    'default': {
+        'BACKEND': 'django.core.cache.backends.filebased.FileBasedCache',
+        'LOCATION': BASE_DIR / '.cache',
+    }
+}

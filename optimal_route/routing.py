@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 import requests
 from django.conf import settings
+from django.core.cache import cache
 from django.core.exceptions import ImproperlyConfigured
 
 logger = logging.getLogger(__name__)
@@ -17,6 +18,13 @@ DIRECTIONS_URL = (
     'https://api.heigit.org/openrouteservice/v2/directions/driving-car/geojson'
 )
 METERS_PER_MILE = 1609.344
+
+# Roads rarely change, so a route can be reused for a day. Fuel stops are NOT
+# cached: they are recomputed on every request (milliseconds), so new prices
+# apply immediately after a re-import.
+ROUTE_CACHE_SECONDS = 24 * 60 * 60
+# 4 decimal places is about 11 meters: requests that close share one route.
+COORDINATE_DECIMALS = 4
 
 # (connect, read) timeouts in seconds. requests has NO default timeout:
 # without one, a hung routing server would block our worker forever.
@@ -51,8 +59,28 @@ class Route:
     bbox: list  # [min_lng, min_lat, max_lng, max_lat]
 
 
+def route_cache_key(start, finish):
+    # The 'v1' lets us invalidate every cached route at once if the Route
+    # format ever changes: bump it to 'v2' and old entries are never read.
+    return 'route:v1:{:.4f},{:.4f}:{:.4f},{:.4f}'.format(*start, *finish)
+
+
 def get_route(start, finish):
-    """Return the driving Route between two (lat, lng) points."""
+    """Return the driving Route between two (lat, lng) points, cached."""
+    start = tuple(round(value, COORDINATE_DECIMALS) for value in start)
+    finish = tuple(round(value, COORDINATE_DECIMALS) for value in finish)
+    key = route_cache_key(start, finish)
+
+    route = cache.get(key)
+    if route is None:
+        # Errors propagate before cache.set, so failures are never cached.
+        route = fetch_route(start, finish)
+        cache.set(key, route, ROUTE_CACHE_SECONDS)
+    return route
+
+
+def fetch_route(start, finish):
+    """Ask ORS for the driving Route between two (lat, lng) points."""
     if not settings.ORS_API_KEY:
         # Our misconfiguration, not an outage: fail loudly with a 500.
         raise ImproperlyConfigured('Set the ORS_API_KEY environment variable.')
